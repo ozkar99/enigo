@@ -31,17 +31,65 @@ use xkbcommon::xkb;
 use super::text::utf8_chunks;
 use super::xkb::Keymap;
 use crate::{
-    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse,
-    NewConError, keycodes::ModifierBitflag,
+    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Monitor, Mouse,
+    NewConError, Rect, keycodes::ModifierBitflag,
 };
 
 pub type Keycode = u32;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OutputInfo {
+    x: i32,
+    y: i32,
     width: i32,
     height: i32,
+    scale: i32,
     transform: bool,
+    name: Option<String>,
+}
+
+impl Default for OutputInfo {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            scale: 1,
+            transform: false,
+            name: None,
+        }
+    }
+}
+
+impl OutputInfo {
+    const fn dimensions(&self) -> (i32, i32) {
+        if self.transform {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+}
+
+fn wayland_abs_coords(x: i32, y: i32, bounds: Rect) -> InputResult<(u32, u32, u32, u32)> {
+    let x_extent = u32::try_from(bounds.width)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or(InputError::InvalidInput("x_extend must be positive"))?;
+    let y_extent = u32::try_from(bounds.height)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or(InputError::InvalidInput("y_extend must be positive"))?;
+    let local_x = i64::from(x) - i64::from(bounds.x);
+    let local_y = i64::from(y) - i64::from(bounds.y);
+    let x = u32::try_from(local_x).map_err(|_| {
+        InputError::InvalidInput("the absolute coordinates cannot be before the virtual desktop")
+    })?;
+    let y = u32::try_from(local_y).map_err(|_| {
+        InputError::InvalidInput("the absolute coordinates cannot be before the virtual desktop")
+    })?;
+    Ok((x, y, x_extent, y_extent))
 }
 
 pub struct Con {
@@ -790,20 +838,26 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_output::Event::Geometry { transform, .. } => {
+            wl_output::Event::Geometry {
+                x, y, transform, ..
+            } => {
                 debug!("WlOutput received event:\n{event:?}");
-                // The width and height need to get switched if the transform
-                // changes them TODO: Check if this really is needed
-                if transform == WEnum::Value(wl_output::Transform::_90)
-                    || transform == WEnum::Value(wl_output::Transform::_270)
-                    || transform == WEnum::Value(wl_output::Transform::Flipped90)
-                    || transform == WEnum::Value(wl_output::Transform::Flipped270)
+                if let Some((_, _, output_data)) =
+                    state.outputs.iter_mut().find(|(_, o, _)| o == output)
                 {
-                    if let Some((_, _, output_data)) =
-                        state.outputs.iter_mut().find(|(_, o, _)| o == output)
-                    {
-                        output_data.transform = true;
-                    }
+                    output_data.x = x;
+                    output_data.y = y;
+                    // The width and height need to get switched if the
+                    // transform rotates by 90° or 270°.
+                    output_data.transform = matches!(
+                        transform,
+                        WEnum::Value(
+                            wl_output::Transform::_90
+                                | wl_output::Transform::_270
+                                | wl_output::Transform::Flipped90
+                                | wl_output::Transform::Flipped270
+                        )
+                    );
                 }
             }
             wl_output::Event::Mode {
@@ -813,22 +867,32 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandState {
                 refresh: _,
             } => {
                 debug!("WlOutput received event:\n{event:?}");
-                if let WEnum::Value(value_flags) = flags {
-                    if value_flags.contains(Mode::Current) {
-                        if let Some((_, _, output_data)) =
-                            state.outputs.iter_mut().find(|(_, o, _)| o == output)
-                        {
-                            output_data.width = width;
-                            output_data.height = height;
-                        }
-                    }
+                if let WEnum::Value(value_flags) = flags
+                    && value_flags.contains(Mode::Current)
+                    && let Some((_, _, output_data)) =
+                        state.outputs.iter_mut().find(|(_, o, _)| o == output)
+                {
+                    output_data.width = width;
+                    output_data.height = height;
                 }
             }
-            // TODO: Check if Scale is relevant
-            wl_output::Event::Done
-            | wl_output::Event::Scale { factor: _ }
-            | wl_output::Event::Name { name: _ }
-            | wl_output::Event::Description { description: _ } => {
+            wl_output::Event::Scale { factor } => {
+                debug!("WlOutput received event:\n{event:?}");
+                if let Some((_, _, output_data)) =
+                    state.outputs.iter_mut().find(|(_, o, _)| o == output)
+                {
+                    output_data.scale = factor.max(1);
+                }
+            }
+            wl_output::Event::Name { name } => {
+                debug!("WlOutput received event:\n{event:?}");
+                if let Some((_, _, output_data)) =
+                    state.outputs.iter_mut().find(|(_, o, _)| o == output)
+                {
+                    output_data.name = (!name.is_empty()).then_some(name);
+                }
+            }
+            wl_output::Event::Done | wl_output::Event::Description { description: _ } => {
                 trace!("WlOutput received irrelevant event:\n{event:?}");
             }
             _ => warn!("WlOutput received unknown event:\n{event:?}"),
@@ -1029,19 +1093,8 @@ impl Mouse for Con {
                 vp.motion(time, x as f64, y as f64);
             }
             Coordinate::Abs => {
-                let (x_extend, y_extend) = self.main_display()?;
-                let x_extend: u32 = x_extend
-                    .try_into()
-                    .map_err(|_| InputError::InvalidInput("x_extend cannot be negative"))?;
-                let y_extend: u32 = y_extend
-                    .try_into()
-                    .map_err(|_| InputError::InvalidInput("y_extend cannot be negative"))?;
-                let x: u32 = x.try_into().map_err(|_| {
-                    InputError::InvalidInput("the absolute coordinates cannot be negative")
-                })?;
-                let y: u32 = y.try_into().map_err(|_| {
-                    InputError::InvalidInput("the absolute coordinates cannot be negative")
-                })?;
+                let bounds = self.virtual_display()?;
+                let (x, y, x_extend, y_extend) = wayland_abs_coords(x, y, bounds)?;
 
                 trace!("vp.motion_absolute({time}, {x}, {y}, {x_extend}, {y_extend})");
                 vp.motion_absolute(time, x, y, x_extend, y_extend);
@@ -1111,13 +1164,35 @@ impl Mouse for Con {
         // TODO: The assumption here is that the output we store in the first
         // position is the main display. This likely can be wrong
         match self.state.outputs.first() {
-            // Switch width and height if the output was transformed
-            Some((_, _, output_info)) if output_info.transform => {
-                Ok((output_info.height, output_info.width))
-            }
-            Some((_, _, output_info)) => Ok((output_info.width, output_info.height)),
+            Some((_, _, output_info)) => Ok(output_info.dimensions()),
             None => Err(InputError::Simulate("No screens available")),
         }
+    }
+
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        if self.state.outputs.is_empty() {
+            return Err(InputError::Simulate("No screens available"));
+        }
+        let monitors = self
+            .state
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(idx, (global_name, _, output_info))| {
+                let (width, height) = output_info.dimensions();
+                Monitor {
+                    id: u64::from(*global_name),
+                    name: output_info.name.clone(),
+                    x: output_info.x,
+                    y: output_info.y,
+                    width,
+                    height,
+                    is_primary: idx == 0,
+                    scale_factor: f64::from(output_info.scale.max(1)),
+                }
+            })
+            .collect();
+        Ok(monitors)
     }
 
     fn location(&self) -> InputResult<(i32, i32)> {
@@ -1140,4 +1215,30 @@ fn is_alive<P: wayland_client::Proxy>(proxy: &P) -> InputResult<()> {
 /// Bind at most the version supported by our generated protocol bindings.
 fn bind_version<P: wayland_client::Proxy>(advertised: u32) -> u32 {
     advertised.min(P::interface().version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_abs_coords_single_and_multi_monitor() {
+        let single = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(
+            wayland_abs_coords(500, 200, single),
+            Ok((500, 200, 1920, 1080))
+        );
+        assert!(wayland_abs_coords(-1, 200, single).is_err());
+
+        let multi = Rect::new(-1920, -1080, 3840, 2160);
+        assert_eq!(
+            wayland_abs_coords(-960, -540, multi),
+            Ok((960, 540, 3840, 2160))
+        );
+        assert_eq!(
+            wayland_abs_coords(960, 540, multi),
+            Ok((2880, 1620, 3840, 2160))
+        );
+        assert!(wayland_abs_coords(-1921, 0, multi).is_err());
+    }
 }

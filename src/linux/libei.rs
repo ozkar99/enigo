@@ -14,7 +14,8 @@ use xkbcommon::xkb;
 use super::text::utf8_chunks;
 use super::{MAX_KEYCODE, MAX_KEYMAP_SIZE};
 use crate::{
-    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse, NewConError,
+    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Monitor, Mouse,
+    NewConError,
 };
 pub type Keycode = u32;
 
@@ -1030,13 +1031,37 @@ impl Mouse for Con {
     }
 
     fn main_display(&self) -> InputResult<(i32, i32)> {
-        // TODO Implement this
-        error!(
-            "You tried to get the dimensions of the main display. I don't know how this is possible under Wayland. Let me know if there is a new protocol"
-        );
+        let monitors = self.monitors()?;
+        if let Some(primary) = monitors.iter().find(|m| m.is_primary).or(monitors.first()) {
+            return Ok((primary.width, primary.height));
+        }
         Err(InputError::Simulate(
-            "main_display is not implemented: Wayland does not provide a protocol to query the main display size",
+            "no display regions were advertised by the EIS implementation",
         ))
+    }
+
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        self.ensure_connected()?;
+        let regions = self
+            .devices
+            .values()
+            .find(|data| {
+                data.interface::<ei::PointerAbsolute>().is_some() && !data.regions.is_empty()
+            })
+            .or_else(|| self.devices.values().find(|data| !data.regions.is_empty()))
+            .map(|data| &data.regions);
+        let Some(regions) = regions else {
+            return Err(InputError::Simulate(
+                "no display regions were advertised by the EIS implementation",
+            ));
+        };
+        let monitors = regions_to_monitors(regions);
+        if monitors.is_empty() {
+            return Err(InputError::Simulate(
+                "no valid display regions were advertised by the EIS implementation",
+            ));
+        }
+        Ok(monitors)
     }
 
     fn location(&self) -> InputResult<(i32, i32)> {
@@ -1066,6 +1091,38 @@ impl Drop for Con {
         let _ = self.context.flush(); // Ignore the errors if the connection was
         // dropped
     }
+}
+
+fn regions_to_monitors(regions: &[DeviceRegion]) -> Vec<Monitor> {
+    let mut monitors: Vec<Monitor> = regions
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.width > 0 && r.height > 0)
+        .map(|(idx, r)| {
+            let scale_factor = if r.scale.is_finite() && r.scale > 0.0 {
+                f64::from(r.scale)
+            } else {
+                1.0
+            };
+            Monitor {
+                id: idx as u64,
+                name: None,
+                x: r.offset_x as i32,
+                y: r.offset_y as i32,
+                width: r.width as i32,
+                height: r.height as i32,
+                is_primary: r.offset_x == 0 && r.offset_y == 0,
+                scale_factor,
+            }
+        })
+        .collect();
+    if !monitors.iter().any(|m| m.is_primary)
+        && let Some(first) = monitors.first_mut()
+    {
+        first.is_primary = true;
+    }
+    monitors.sort_by_key(|m| !m.is_primary);
+    monitors
 }
 
 /// Timestamp for `ei_device.frame` in microseconds of `CLOCK_MONOTONIC`, as
@@ -1193,5 +1250,39 @@ mod tests {
 
         assert!(keyboard.key_to_keycode(Key::Unicode('a')).is_err());
         assert!(keyboard.key_to_keycode(Key::Unicode('b')).is_err());
+    }
+
+    #[test]
+    fn converts_ei_regions_to_monitors() {
+        let regions = vec![
+            DeviceRegion {
+                offset_x: 1920,
+                offset_y: 0,
+                width: 2560,
+                height: 1440,
+                scale: 1.5,
+            },
+            DeviceRegion {
+                offset_x: 0,
+                offset_y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+            },
+            DeviceRegion {
+                offset_x: 0,
+                offset_y: 0,
+                width: 0,
+                height: 1080,
+                scale: 1.0,
+            },
+        ];
+        let monitors = regions_to_monitors(&regions);
+        assert_eq!(monitors.len(), 2);
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[0].bounds(), crate::Rect::new(0, 0, 1920, 1080));
+        assert!(!monitors[1].is_primary);
+        assert_eq!(monitors[1].bounds(), crate::Rect::new(1920, 0, 2560, 1440));
+        assert!((monitors[1].scale_factor - 1.5).abs() < f64::EPSILON);
     }
 }

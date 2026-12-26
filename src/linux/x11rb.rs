@@ -20,7 +20,8 @@ use xkbcommon::xkb;
 
 use super::xkb::Keymap;
 use crate::{
-    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse, NewConError,
+    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Monitor, Mouse,
+    NewConError,
 };
 
 type CompositorConnection = XCBConnection;
@@ -292,6 +293,144 @@ impl Con {
         );
         Ok(())
     }
+    fn randr_monitors_v15(&self) -> Option<Vec<Monitor>> {
+        let reply = self
+            .connection
+            .randr_get_monitors(self.screen.root, true)
+            .ok()?
+            .reply()
+            .ok()?;
+        let mut monitors: Vec<Monitor> = reply
+            .monitors
+            .into_iter()
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| {
+                let name = self
+                    .connection
+                    .get_atom_name(m.name)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| String::from_utf8(r.name).ok())
+                    .filter(|s| !s.is_empty());
+                Monitor {
+                    id: u64::from(m.name),
+                    name,
+                    x: i32::from(m.x),
+                    y: i32::from(m.y),
+                    width: i32::from(m.width),
+                    height: i32::from(m.height),
+                    is_primary: m.primary,
+                    scale_factor: 1.0,
+                }
+            })
+            .collect();
+        if monitors.is_empty() {
+            return None;
+        }
+        finalize_monitors(&mut monitors);
+        Some(monitors)
+    }
+
+    fn randr_monitors_fallback(&self) -> InputResult<Vec<Monitor>> {
+        let resources = self
+            .connection
+            .randr_get_screen_resources(self.screen.root)
+            .map_err(|e| {
+                error!("{e}");
+                InputError::Simulate("error when requesting randr_get_screen_resources with x11rb")
+            })?
+            .reply()
+            .map_err(|e| {
+                error!("{e}");
+                InputError::Simulate(
+                    "error with the reply of randr_get_screen_resources with x11rb",
+                )
+            })?;
+
+        let primary_output = self
+            .connection
+            .randr_get_output_primary(self.screen.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.output);
+
+        let mut monitors = Vec::new();
+        for output in resources.outputs {
+            let Ok(output_cookie) = self
+                .connection
+                .randr_get_output_info(output, resources.config_timestamp)
+            else {
+                continue;
+            };
+            let Ok(output_info) = output_cookie.reply() else {
+                continue;
+            };
+            if output_info.crtc == 0 {
+                continue;
+            }
+            let Ok(crtc_cookie) = self
+                .connection
+                .randr_get_crtc_info(output_info.crtc, resources.config_timestamp)
+            else {
+                continue;
+            };
+            let Ok(crtc) = crtc_cookie.reply() else {
+                continue;
+            };
+            if crtc.width == 0 || crtc.height == 0 {
+                continue;
+            }
+            let name = String::from_utf8(output_info.name)
+                .ok()
+                .filter(|s| !s.is_empty());
+            monitors.push(Monitor {
+                id: u64::from(output),
+                name,
+                x: i32::from(crtc.x),
+                y: i32::from(crtc.y),
+                width: i32::from(crtc.width),
+                height: i32::from(crtc.height),
+                is_primary: primary_output == Some(output),
+                scale_factor: 1.0,
+            });
+        }
+
+        if monitors.is_empty() {
+            let (width, height) = resources.modes.first().map_or(
+                (
+                    i32::from(self.screen.width_in_pixels),
+                    i32::from(self.screen.height_in_pixels),
+                ),
+                |mode| (i32::from(mode.width), i32::from(mode.height)),
+            );
+            if width <= 0 || height <= 0 {
+                return Err(InputError::Simulate("no active X11 displays found"));
+            }
+            monitors.push(Monitor {
+                id: 0,
+                name: None,
+                x: 0,
+                y: 0,
+                width,
+                height,
+                is_primary: true,
+                scale_factor: 1.0,
+            });
+        } else {
+            finalize_monitors(&mut monitors);
+        }
+
+        Ok(monitors)
+    }
+}
+
+fn finalize_monitors(monitors: &mut [Monitor]) {
+    if !monitors.iter().any(|m| m.is_primary)
+        && let Some(first) = monitors.first_mut()
+    {
+        first.is_primary = true;
+    }
+    monitors.sort_by_key(|m| !m.is_primary);
 }
 
 impl Drop for Con {
@@ -496,14 +635,10 @@ impl Mouse for Con {
         let root = x11rb::NONE; //  the root window of the screen the pointer is currently on
 
         let Ok(root_x) = x.try_into() else {
-            return Err(InputError::InvalidInput(
-                "the coordinates cannot be negative and must fit in i16",
-            ));
+            return Err(InputError::InvalidInput("the coordinates must fit in i16"));
         };
         let Ok(root_y) = y.try_into() else {
-            return Err(InputError::InvalidInput(
-                "the coordinates cannot be negative and must fit in i16",
-            ));
+            return Err(InputError::InvalidInput("the coordinates must fit in i16"));
         };
         let deviceid = XTEST_CORE_DEVICE;
 
@@ -539,23 +674,18 @@ impl Mouse for Con {
     }
 
     fn main_display(&self) -> InputResult<(i32, i32)> {
-        let main_display = self
-            .connection
-            .randr_get_screen_resources(self.screen.root)
-            .map_err(|e| {
-                error!("{e}");
-                InputError::Simulate("error when requesting randr_get_screen_resources with x11rb")
-            })?
-            .reply()
-            .map_err(|e| {
-                error!("{e}");
-                InputError::Simulate(
-                    "error with the reply of randr_get_screen_resources with x11rb",
-                )
-            })?
-            .modes[0];
+        let monitors = self.monitors()?;
+        if let Some(primary) = monitors.iter().find(|m| m.is_primary).or(monitors.first()) {
+            return Ok((primary.width, primary.height));
+        }
+        Err(InputError::Simulate("no active X11 displays found"))
+    }
 
-        Ok((main_display.width as i32, main_display.height as i32))
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        if let Some(monitors) = self.randr_monitors_v15() {
+            return Ok(monitors);
+        }
+        self.randr_monitors_fallback()
     }
 
     fn location(&self) -> InputResult<(i32, i32)> {

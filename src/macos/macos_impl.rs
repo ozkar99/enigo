@@ -23,7 +23,7 @@ use objc2_core_graphics::{
 use objc2_foundation::NSPoint;
 
 use crate::{
-    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse,
+    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Monitor, Mouse,
     NewConError, Settings,
 };
 
@@ -280,6 +280,46 @@ impl Mouse for Enigo {
         debug!("\x1b[93mmain_display()\x1b[0m");
         let display = CGDisplay::main();
         Ok((display.pixels_wide() as i32, display.pixels_high() as i32))
+    }
+
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        debug!("\x1b[93mmonitors()\x1b[0m");
+        let display_ids = CGDisplay::active_displays().map_err(|e| {
+            error!("CGDisplay::active_displays failed with error {e}");
+            InputError::Simulate("could not enumerate active displays")
+        })?;
+        if display_ids.is_empty() {
+            return Err(InputError::Simulate("no active displays found"));
+        }
+        let mut monitors: Vec<Monitor> = display_ids
+            .into_iter()
+            .map(|id| {
+                let display = CGDisplay::new(id);
+                let bounds = display.bounds();
+                #[allow(clippy::cast_precision_loss)]
+                let scale_factor = display
+                    .display_mode()
+                    .and_then(|mode| {
+                        let logical_width = mode.width();
+                        let pixel_width = mode.pixel_width();
+                        (logical_width > 0 && pixel_width > 0)
+                            .then(|| pixel_width as f64 / logical_width as f64)
+                    })
+                    .unwrap_or(1.0);
+                Monitor {
+                    id: u64::from(id),
+                    name: None,
+                    x: bounds.origin.x as i32,
+                    y: bounds.origin.y as i32,
+                    width: bounds.size.width as i32,
+                    height: bounds.size.height as i32,
+                    is_primary: display.is_main(),
+                    scale_factor,
+                }
+            })
+            .collect();
+        monitors.sort_by_key(|m| !m.is_primary);
+        Ok(monitors)
     }
 
     fn location(&self) -> InputResult<(i32, i32)> {

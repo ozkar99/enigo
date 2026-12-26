@@ -1,8 +1,8 @@
 use log::{debug, error, trace, warn};
 
 use crate::{
-    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse,
-    NewConError, Settings,
+    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Monitor, Mouse,
+    NewConError, Rect, Settings,
 };
 
 // If none of these features is enabled, there is no way to simulate input
@@ -682,6 +682,106 @@ impl Mouse for Enigo {
             res = con.main_display();
             if res.is_ok() {
                 debug!("successfully got the dimensions");
+                return res;
+            }
+        }
+        res
+    }
+
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        debug!("\x1b[93mmonitors()\x1b[0m");
+        let mut res = Err(InputError::Simulate("No protocol to enumerate monitors"));
+
+        #[cfg(any(
+            all(feature = "xdg_desktop", feature = "tokio"),
+            all(feature = "xdg_desktop", feature = "smol")
+        ))]
+        if let Some(con) = self.xdg_desktop.as_ref() {
+            trace!("try enumerating monitors via xdg_desktop");
+            res = con.monitors();
+            if res.is_ok() {
+                debug!("successfully enumerated monitors via xdg_desktop");
+                return res;
+            }
+        }
+        #[cfg(feature = "wayland")]
+        if let Some(con) = self.wayland.as_ref() {
+            trace!("try enumerating monitors via wayland");
+            res = con.monitors();
+            if res.is_ok() {
+                debug!("successfully enumerated monitors via wayland");
+                return res;
+            }
+        }
+        #[cfg(any(feature = "x11rb", feature = "xdo"))]
+        if let Some(con) = self.x11.as_ref() {
+            trace!("try enumerating monitors via x11");
+            res = con.monitors();
+            if res.is_ok() {
+                debug!("successfully enumerated monitors via x11");
+                return res;
+            }
+        }
+        #[cfg(any(
+            all(feature = "libei", feature = "tokio"),
+            all(feature = "libei", feature = "smol")
+        ))]
+        if let Some(con) = self.libei.as_ref() {
+            trace!("try enumerating monitors via libei");
+            res = con.monitors();
+            if res.is_ok() {
+                debug!("successfully enumerated monitors via libei");
+                return res;
+            }
+        }
+        res
+    }
+
+    fn virtual_display(&self) -> InputResult<Rect> {
+        debug!("\x1b[93mvirtual_display()\x1b[0m");
+        let mut res = Err(InputError::Simulate(
+            "No protocol to get the virtual display dimensions",
+        ));
+
+        #[cfg(any(
+            all(feature = "xdg_desktop", feature = "tokio"),
+            all(feature = "xdg_desktop", feature = "smol")
+        ))]
+        if let Some(con) = self.xdg_desktop.as_ref() {
+            trace!("try getting the virtual display via xdg_desktop");
+            res = con.virtual_display();
+            if res.is_ok() {
+                debug!("successfully got the virtual display via xdg_desktop");
+                return res;
+            }
+        }
+        #[cfg(feature = "wayland")]
+        if let Some(con) = self.wayland.as_ref() {
+            trace!("try getting the virtual display via wayland");
+            res = con.virtual_display();
+            if res.is_ok() {
+                debug!("successfully got the virtual display via wayland");
+                return res;
+            }
+        }
+        #[cfg(any(feature = "x11rb", feature = "xdo"))]
+        if let Some(con) = self.x11.as_ref() {
+            trace!("try getting the virtual display via x11");
+            res = con.virtual_display();
+            if res.is_ok() {
+                debug!("successfully got the virtual display via x11");
+                return res;
+            }
+        }
+        #[cfg(any(
+            all(feature = "libei", feature = "tokio"),
+            all(feature = "libei", feature = "smol")
+        ))]
+        if let Some(con) = self.libei.as_ref() {
+            trace!("try getting the virtual display via libei");
+            res = con.virtual_display();
+            if res.is_ok() {
+                debug!("successfully got the virtual display via libei");
                 return res;
             }
         }

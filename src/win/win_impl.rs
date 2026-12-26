@@ -1,7 +1,10 @@
 use std::mem::size_of;
 
 use log::{debug, error, info, warn};
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
@@ -9,22 +12,26 @@ use windows::Win32::UI::{
         MAP_VIRTUAL_KEY_TYPE, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MOUSE_EVENT_FLAGS,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-        MapVirtualKeyExW, SendInput, VIRTUAL_KEY,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+        MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyExW, SendInput, VIRTUAL_KEY,
     },
     WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, GetDpiForMonitor,
+    MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, WHEEL_DELTA,
+    GetCursorPos, GetSystemMetrics, MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, USER_DEFAULT_SCREEN_DPI,
+    WHEEL_DELTA,
 };
+use windows::core::BOOL;
 
 use crate::{
-    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse,
-    NewConError, Settings,
+    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Monitor, Mouse,
+    NewConError, Rect, Settings,
 };
 
 type ScanCode = u16;
@@ -71,6 +78,84 @@ pub struct Enigo {
                                              * parameter */
 }
 
+fn normalize_axis(coord: i32, origin: i32, extent: i32) -> i32 {
+    if extent <= 1 {
+        return 0;
+    }
+    let offset = i64::from(coord) - i64::from(origin);
+    let max_offset = i64::from(extent) - 1;
+    let clamped = offset.clamp(0, max_offset);
+    // Map each physical pixel to the center of its bucket in `0..=65535`.
+    // This round-trips cleanly across the entire virtual desktop regardless of
+    // monitor count or negative origins.
+    let normalized = (clamped * 65_536 + 32_768) / i64::from(extent);
+    normalized.clamp(0, 65_535) as i32
+}
+
+fn normalize_virtual_desktop_coords(x: i32, y: i32, bounds: Rect) -> InputResult<(i32, i32)> {
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return Err(InputError::Simulate(
+            "could not get the dimensions of the virtual desktop",
+        ));
+    }
+    Ok((
+        normalize_axis(x, bounds.x, bounds.width),
+        normalize_axis(y, bounds.y, bounds.height),
+    ))
+}
+
+unsafe extern "system" fn monitor_enum_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let monitors = unsafe { &mut *(lparam.0 as *mut Vec<Monitor>) };
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmonitor, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+        let r = info.monitorInfo.rcMonitor;
+        let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        let name_len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let name = String::from_utf16_lossy(&info.szDevice[..name_len]);
+        let name = (!name.is_empty()).then_some(name);
+
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let scale_factor = if unsafe {
+            GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y)
+        }
+        .is_ok()
+            && dpi_x > 0
+        {
+            f64::from(dpi_x) / f64::from(USER_DEFAULT_SCREEN_DPI)
+        } else {
+            1.0
+        };
+
+        monitors.push(Monitor {
+            id: hmonitor.0 as usize as u64,
+            name,
+            x: r.left,
+            y: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+            is_primary,
+            scale_factor,
+        });
+    }
+    BOOL(1)
+}
+
 fn send_input(input: &[INPUT]) -> InputResult<()> {
     if input.is_empty() {
         return Ok(());
@@ -80,9 +165,9 @@ fn send_input(input: &[INPUT]) -> InputResult<()> {
             "the size of the INPUT was so large, the size exceeded i32::MAX",
         ));
     };
-    let Ok(input_len) = input.len().try_into() else {
+    let Ok(input_len) = u32::try_from(input.len()) else {
         return Err(InputError::InvalidInput(
-            "the number of INPUT was so large, the length of the Vec exceeded i32::MAX",
+            "the number of INPUT was so large, the length of the Vec exceeded u32::MAX",
         ));
     };
     if unsafe { SendInput(input, input_size) } == input_len {
@@ -197,19 +282,21 @@ impl Mouse for Enigo {
 
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> InputResult<()> {
         debug!("\x1b[93mmove_mouse(x: {x:?}, y: {y:?}, coordinate:{coordinate:?})\x1b[0m");
+        // Keep per-monitor DPI awareness active through `SendInput` so Windows
+        // does not DPI-virtualize absolute virtual-desktop coordinates on
+        // processes without a DPI-aware manifest.
+        let _dpi_guard = (coordinate == Coordinate::Abs).then(ThreadDpiAwarenessGuard::per_monitor);
         let (flags, x, y) = if coordinate == Coordinate::Abs {
-            // 0-screen width/height - 1 map to 0-65535
-            // Add w/2 or h/2 to round off
-            // See https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mouse_event#remarks
-            let (w, h) = self.main_display()?;
-            let w = w as i64 - 1;
-            let h = h as i64 - 1;
-            let x = x as i64;
-            let y = y as i64;
-            let x = (x * 65535 + w / 2 * x.signum()) / w;
-            let y = (y * 65535 + h / 2 * y.signum()) / h;
-            // TODO: Check if we should use MOUSEEVENTF_VIRTUALDESK too
-            (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x as i32, y as i32)
+            // Map physical virtual desktop coordinates onto 0..=65535 across
+            // all monitors using MOUSEEVENTF_VIRTUALDESK.
+            // See https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-mouseinput
+            let bounds = self.virtual_display()?;
+            let (dx, dy) = normalize_virtual_desktop_coords(x, y, bounds)?;
+            (
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                dx,
+                dy,
+            )
         } else if self.windows_subject_to_mouse_speed_and_acceleration_level {
             // Quote from documentation (http://web.archive.org/web/20241118235853/https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mouse_event):
             // Relative mouse motion is subject to the settings for mouse speed
@@ -295,6 +382,36 @@ impl Mouse for Enigo {
             ))
         } else {
             Ok((w, h))
+        }
+    }
+
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        debug!("\x1b[93mmonitors()\x1b[0m");
+        let _dpi_guard = ThreadDpiAwarenessGuard::per_monitor();
+        let mut monitors: Vec<Monitor> = Vec::new();
+        let lparam = LPARAM((&raw mut monitors) as isize);
+        let ok = unsafe { EnumDisplayMonitors(None, None, Some(monitor_enum_proc), lparam) };
+        if !ok.as_bool() || monitors.is_empty() {
+            return Err(InputError::Simulate("could not enumerate display monitors"));
+        }
+        // Keep the primary monitor first while preserving relative order.
+        monitors.sort_by_key(|m| !m.is_primary);
+        Ok(monitors)
+    }
+
+    fn virtual_display(&self) -> InputResult<Rect> {
+        debug!("\x1b[93mvirtual_display()\x1b[0m");
+        let _dpi_guard = ThreadDpiAwarenessGuard::per_monitor();
+        let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if width <= 0 || height <= 0 {
+            Err(InputError::Simulate(
+                "could not get the dimensions of the virtual desktop",
+            ))
+        } else {
+            Ok(Rect::new(x, y, width, height))
         }
     }
 
@@ -642,5 +759,69 @@ impl Drop for Enigo {
             }
         }
         debug!("released all held keys");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip_floor(dx: i32, origin: i32, extent: i32) -> i32 {
+        origin + ((i64::from(dx) * i64::from(extent)) / 65_536) as i32
+    }
+
+    fn round_trip_round(dx: i32, origin: i32, extent: i32) -> i32 {
+        origin + ((i64::from(dx) * i64::from(extent - 1) + 32_767) / 65_535) as i32
+    }
+
+    #[test]
+    fn normalize_single_monitor_every_pixel() {
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        for x in 0..bounds.width {
+            let (dx, _) = normalize_virtual_desktop_coords(x, 0, bounds).unwrap();
+            assert_eq!(round_trip_floor(dx, bounds.x, bounds.width), x);
+            assert_eq!(round_trip_round(dx, bounds.x, bounds.width), x);
+        }
+        for y in 0..bounds.height {
+            let (_, dy) = normalize_virtual_desktop_coords(0, y, bounds).unwrap();
+            assert_eq!(round_trip_floor(dy, bounds.y, bounds.height), y);
+            assert_eq!(round_trip_round(dy, bounds.y, bounds.height), y);
+        }
+    }
+
+    #[test]
+    fn normalize_multi_monitor_negative_origin() {
+        // Left monitor (-1920..0) + Primary (0..2560), plus top monitor (-1080..0)
+        let bounds = Rect::new(-1920, -1080, 4480, 2520);
+        for x in [-1920, -1919, -960, -1, 0, 1, 1280, 2558, 2559] {
+            let (dx, _) = normalize_virtual_desktop_coords(x, 0, bounds).unwrap();
+            assert_eq!(round_trip_floor(dx, bounds.x, bounds.width), x);
+            assert_eq!(round_trip_round(dx, bounds.x, bounds.width), x);
+        }
+        for y in [-1080, -1079, -540, -1, 0, 1, 720, 1438, 1439] {
+            let (_, dy) = normalize_virtual_desktop_coords(0, y, bounds).unwrap();
+            assert_eq!(round_trip_floor(dy, bounds.y, bounds.height), y);
+            assert_eq!(round_trip_round(dy, bounds.y, bounds.height), y);
+        }
+    }
+
+    #[test]
+    fn normalize_clamps_out_of_bounds_and_extremes() {
+        let bounds = Rect::new(-1920, 0, 3840, 1080);
+        let (dx_min, dy_min) =
+            normalize_virtual_desktop_coords(i32::MIN, i32::MIN, bounds).unwrap();
+        assert_eq!(round_trip_floor(dx_min, bounds.x, bounds.width), -1920);
+        assert_eq!(round_trip_floor(dy_min, bounds.y, bounds.height), 0);
+
+        let (dx_max, dy_max) =
+            normalize_virtual_desktop_coords(i32::MAX, i32::MAX, bounds).unwrap();
+        assert_eq!(round_trip_floor(dx_max, bounds.x, bounds.width), 1919);
+        assert_eq!(round_trip_floor(dy_max, bounds.y, bounds.height), 1079);
+    }
+
+    #[test]
+    fn normalize_rejects_invalid_bounds() {
+        assert!(normalize_virtual_desktop_coords(0, 0, Rect::new(0, 0, 0, 1080)).is_err());
+        assert!(normalize_virtual_desktop_coords(0, 0, Rect::new(0, 0, 1920, -1)).is_err());
     }
 }
