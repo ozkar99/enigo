@@ -411,6 +411,14 @@ impl Mouse for EnigoTest {
         Ok(enigo_res)
     }
 
+    fn monitors(&self) -> enigo::InputResult<Vec<enigo::Monitor>> {
+        self.enigo.monitors()
+    }
+
+    fn virtual_display(&self) -> enigo::InputResult<enigo::Rect> {
+        self.enigo.virtual_display()
+    }
+
     fn location(&self) -> enigo::InputResult<(i32, i32)> {
         let enigo_res = self
             .enigo

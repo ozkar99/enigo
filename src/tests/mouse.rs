@@ -201,6 +201,67 @@ fn unit_display_size() {
 
 #[test]
 #[serial(input)]
+#[cfg_attr(
+    feature = "libei",
+    ignore = "monitors() requires display regions from EIS"
+)]
+fn unit_monitors_and_virtual_display() {
+    let enigo = super::new_enigo();
+    let monitors = enigo.monitors().unwrap();
+    log::debug!("Monitors: {monitors:#?}");
+    assert!(!monitors.is_empty());
+    assert!(monitors[0].is_primary);
+
+    let main_size = enigo.main_display().unwrap();
+    assert_eq!((monitors[0].width, monitors[0].height), main_size);
+
+    let virtual_bounds = enigo.virtual_display().unwrap();
+    log::debug!("Virtual display: {virtual_bounds:?}");
+    assert!(virtual_bounds.width >= main_size.0);
+    assert!(virtual_bounds.height >= main_size.1);
+
+    for monitor in &monitors {
+        assert!(monitor.width > 0);
+        assert!(monitor.height > 0);
+        assert!(monitor.scale_factor > 0.0);
+        assert!(virtual_bounds.contains(monitor.x, monitor.y));
+        assert!(virtual_bounds.contains(
+            monitor.x + monitor.width - 1,
+            monitor.y + monitor.height - 1
+        ));
+    }
+
+    let primary = &monitors[0];
+    let found = enigo.monitor_at(primary.x, primary.y).unwrap();
+    assert_eq!(found.map(|m| m.id), Some(primary.id));
+}
+
+#[test]
+#[serial(input)]
+#[cfg_attr(
+    any(feature = "wayland", feature = "libei", feature = "xdg_desktop"),
+    ignore = "location() is not implemented for this backend"
+)]
+fn unit_move_mouse_on_monitor() {
+    let delay = super::get_delay();
+    let mut enigo = super::new_enigo();
+    let monitors = enigo.monitors().unwrap();
+
+    for monitor in &monitors {
+        let local_x = (monitor.width / 2).min(100);
+        let local_y = (monitor.height / 2).min(100);
+        let expected = monitor.to_global(local_x, local_y);
+
+        enigo
+            .move_mouse_on_monitor(monitor.id, local_x, local_y)
+            .unwrap();
+        thread::sleep(delay);
+        assert_eq!(enigo.location().unwrap(), expected);
+    }
+}
+
+#[test]
+#[serial(input)]
 // Test all the mouse buttons, make sure none of them panic
 fn unit_button_click() {
     use strum::IntoEnumIterator;

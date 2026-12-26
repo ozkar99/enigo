@@ -6,7 +6,8 @@ use std::{
 use libc::useconds_t;
 
 use crate::{
-    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse, NewConError,
+    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Monitor, Mouse,
+    NewConError,
 };
 use log::{debug, error};
 use xkeysym::Keysym;
@@ -328,6 +329,20 @@ impl Mouse for Con {
             ));
         }
         Ok((width, height))
+    }
+
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        let (width, height) = self.main_display()?;
+        Ok(vec![Monitor {
+            id: 0,
+            name: None,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            is_primary: true,
+            scale_factor: 1.0,
+        }])
     }
 
     fn location(&self) -> InputResult<(i32, i32)> {

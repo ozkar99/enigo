@@ -43,6 +43,12 @@ pub enum Token {
         i32,
         #[cfg_attr(feature = "serde", serde(default))] Coordinate,
     ),
+    /// Call the [`Mouse::move_mouse_on_monitor`] fn. The first `u64` is the
+    /// target [`crate::Monitor::id`], followed by monitor-local `x` and `y`
+    /// coordinates.
+    #[cfg_attr(feature = "serde", serde(alias = "MM"))]
+    #[cfg_attr(feature = "serde", serde(alias = "mm"))]
+    MoveMouseOnMonitor(u64, i32, i32),
     /// Call the [`Mouse::scroll`] fn.
     #[cfg_attr(feature = "serde", serde(alias = "S"))]
     #[cfg_attr(feature = "serde", serde(alias = "s"))]
@@ -85,6 +91,9 @@ where
             Token::Raw(keycode, direction) => self.raw(*keycode, *direction),
             Token::Button(button, direction) => self.button(*button, *direction),
             Token::MoveMouse(x, y, coordinate) => self.move_mouse(*x, *y, *coordinate),
+            Token::MoveMouseOnMonitor(monitor_id, x, y) => {
+                self.move_mouse_on_monitor(*monitor_id, *x, *y)
+            }
             Token::Scroll(length, axis) => self.scroll(*length, *axis),
             Token::SmoothScroll(length, axis) => self.smooth_scroll(*length, *axis),
             Token::Location(expected_x, expected_y) => match self.location() {

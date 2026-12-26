@@ -26,6 +26,14 @@ impl Mouse for Enigo {
         match self.never {}
     }
 
+    fn monitors(&self) -> crate::InputResult<Vec<crate::Monitor>> {
+        match self.never {}
+    }
+
+    fn virtual_display(&self) -> crate::InputResult<crate::Rect> {
+        match self.never {}
+    }
+
     fn location(&self) -> crate::InputResult<(i32, i32)> {
         match self.never {}
     }

@@ -9,7 +9,8 @@ use ashpd::desktop::{
 use log::{debug, error, trace, warn};
 
 use crate::{
-    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse, NewConError,
+    Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Monitor, Mouse,
+    NewConError,
 };
 
 /// The main struct for handling the event emitting
@@ -461,6 +462,20 @@ impl Mouse for Con {
             log::error!("{e}");
             InputError::Simulate("Failed in custom_block_on")
         })?
+    }
+
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        let (width, height) = self.main_display()?;
+        Ok(vec![Monitor {
+            id: 0,
+            name: None,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            is_primary: true,
+            scale_factor: 1.0,
+        }])
     }
 
     fn location(&self) -> InputResult<(i32, i32)> {

@@ -193,6 +193,176 @@ pub enum Coordinate {
     Rel,
 }
 
+/// Axis-aligned rectangle in virtual desktop coordinates.
+///
+/// `x` and `y` may be negative when a monitor is positioned to the left of or
+/// above the primary display.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Rect {
+    /// Left edge in virtual desktop coordinates.
+    pub x: i32,
+    /// Top edge in virtual desktop coordinates.
+    pub y: i32,
+    /// Width in coordinate-space units.
+    pub width: i32,
+    /// Height in coordinate-space units.
+    pub height: i32,
+}
+
+impl Rect {
+    /// Creates a new rectangle from its top-left corner and dimensions.
+    #[must_use]
+    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Returns the exclusive right edge (`x + width`, saturating on overflow).
+    #[must_use]
+    pub const fn right(&self) -> i32 {
+        self.x.saturating_add(self.width)
+    }
+
+    /// Returns the exclusive bottom edge (`y + height`, saturating on
+    /// overflow).
+    #[must_use]
+    pub const fn bottom(&self) -> i32 {
+        self.y.saturating_add(self.height)
+    }
+
+    /// Returns `true` if `(x, y)` lies inside `[self.x, self.right())` x
+    /// `[self.y, self.bottom())`.
+    #[must_use]
+    pub const fn contains(&self, x: i32, y: i32) -> bool {
+        if self.width <= 0 || self.height <= 0 {
+            return false;
+        }
+        let x64 = x as i64;
+        let y64 = y as i64;
+        let left = self.x as i64;
+        let top = self.y as i64;
+        let right = left + self.width as i64;
+        let bottom = top + self.height as i64;
+        x64 >= left && x64 < right && y64 >= top && y64 < bottom
+    }
+
+    /// Translates coordinates local to this rectangle's top-left corner into
+    /// global virtual desktop coordinates.
+    #[must_use]
+    pub const fn to_global(&self, local_x: i32, local_y: i32) -> (i32, i32) {
+        (
+            self.x.saturating_add(local_x),
+            self.y.saturating_add(local_y),
+        )
+    }
+
+    /// Translates global virtual desktop coordinates into coordinates local to
+    /// this rectangle's top-left corner.
+    #[must_use]
+    pub const fn to_local(&self, global_x: i32, global_y: i32) -> (i32, i32) {
+        (
+            global_x.saturating_sub(self.x),
+            global_y.saturating_sub(self.y),
+        )
+    }
+
+    /// Returns the smallest rectangle that encloses both `self` and `other`.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        let min_x = i64::from(self.x).min(i64::from(other.x));
+        let min_y = i64::from(self.y).min(i64::from(other.y));
+        let max_x = (i64::from(self.x) + i64::from(self.width.max(0)))
+            .max(i64::from(other.x) + i64::from(other.width.max(0)));
+        let max_y = (i64::from(self.y) + i64::from(self.height.max(0)))
+            .max(i64::from(other.y) + i64::from(other.height.max(0)));
+        Self {
+            x: i32::try_from(min_x).unwrap_or(i32::MIN),
+            y: i32::try_from(min_y).unwrap_or(i32::MIN),
+            width: i32::try_from(max_x - min_x).unwrap_or(i32::MAX),
+            height: i32::try_from(max_y - min_y).unwrap_or(i32::MAX),
+        }
+    }
+
+    /// Returns the bounding rectangle enclosing all rectangles in `rects`, or
+    /// `None` if `rects` is empty.
+    #[must_use]
+    pub fn bounding_box<I: IntoIterator<Item = Self>>(rects: I) -> Option<Self> {
+        rects.into_iter().reduce(Self::union)
+    }
+}
+
+/// Information about a single display monitor in the virtual desktop.
+///
+/// Coordinates (`x`, `y`, `width`, `height`) use the same coordinate space
+/// accepted by [`Mouse::move_mouse`] (with [`Coordinate::Abs`]) and returned
+/// by [`Mouse::location`]:
+/// - **Windows:** physical pixels (per-monitor DPI aware).
+/// - **macOS:** Quartz global display coordinates (logical points); multiply by
+///   `scale_factor` to convert to Retina backing pixels.
+/// - **Linux X11 (`x11rb`):** X11 root window pixels from `RandR`.
+/// - **Linux Wayland / `libei`:** compositor output coordinates.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, PartialEq)]
+#[doc(alias = "Display")]
+#[doc(alias = "Screen")]
+pub struct Monitor {
+    /// Platform-specific identifier for this monitor within the session.
+    pub id: u64,
+    /// OS or connector name of the monitor, if available (e.g.
+    /// `\\.\DISPLAY1` on Windows or `DP-1` on Linux).
+    pub name: Option<String>,
+    /// X coordinate of the monitor's top-left corner in virtual desktop space.
+    /// May be negative when positioned to the left of the primary monitor.
+    pub x: i32,
+    /// Y coordinate of the monitor's top-left corner in virtual desktop space.
+    /// May be negative when positioned above the primary monitor.
+    pub y: i32,
+    /// Width of the monitor in coordinate-space units.
+    pub width: i32,
+    /// Height of the monitor in coordinate-space units.
+    pub height: i32,
+    /// Whether this is the primary (main) display.
+    pub is_primary: bool,
+    /// Display DPI scale factor (e.g. `1.0` for 100%, `1.5` for 150%, `2.0`
+    /// for 200% / macOS Retina).
+    pub scale_factor: f64,
+}
+
+impl Monitor {
+    /// Returns this monitor's bounding rectangle in virtual desktop space.
+    #[must_use]
+    pub const fn bounds(&self) -> Rect {
+        Rect::new(self.x, self.y, self.width, self.height)
+    }
+
+    /// Returns `true` if global virtual desktop point `(x, y)` lies inside
+    /// this monitor.
+    #[must_use]
+    pub const fn contains(&self, x: i32, y: i32) -> bool {
+        self.bounds().contains(x, y)
+    }
+
+    /// Translates coordinates local to this monitor's top-left corner into
+    /// global virtual desktop coordinates suitable for [`Mouse::move_mouse`]
+    /// with [`Coordinate::Abs`].
+    #[must_use]
+    pub const fn to_global(&self, local_x: i32, local_y: i32) -> (i32, i32) {
+        self.bounds().to_global(local_x, local_y)
+    }
+
+    /// Translates global virtual desktop coordinates into coordinates local to
+    /// this monitor's top-left corner.
+    #[must_use]
+    pub const fn to_local(&self, global_x: i32, global_y: i32) -> (i32, i32) {
+        self.bounds().to_local(global_x, global_y)
+    }
+}
+
 /// Contains functions to simulate key presses/releases and to input text.
 ///
 /// For entering text, the [`Keyboard::text`] function is best.
@@ -283,12 +453,16 @@ pub trait Keyboard {
     fn raw(&mut self, keycode: u16, direction: Direction) -> InputResult<()>;
 }
 
-/// Contains functions to control the mouse and to get the size of the display.
+/// Contains functions to control the mouse and to inspect the displays.
 /// Enigo uses a cartesian coordinate system for specifying coordinates. The
-/// origin in this system is located in the top-left corner of the current
-/// screen, with positive values extending along the axes down and to the
-/// right of the origin point and it is measured in pixels. The same coordinate
-/// system is used on all operating systems.
+/// origin `(0, 0)` is located in the top-left corner of the primary display,
+/// with positive values extending down and to the right. On multi-monitor
+/// setups, secondary monitors arranged to the left of or above the primary
+/// display have negative `x` or `y` coordinates in virtual desktop space (on
+/// X11, the root desktop origin is `(0, 0)` and monitors are laid out with
+/// non-negative coordinates). The same coordinate system is used for
+/// [`Mouse::move_mouse`], [`Mouse::location`], [`Mouse::monitors`], and
+/// [`Mouse::virtual_display`].
 #[doc(alias = "MouseControllable")]
 pub trait Mouse {
     /// Sends an individual mouse button event. You can use this for example to
@@ -303,12 +477,16 @@ pub trait Mouse {
 
     /// Move the mouse cursor to the specified x and y coordinates.
     ///
-    /// You can specify absolute coordinates or relative from the current
-    /// position.
+    /// You can specify absolute coordinates in the virtual desktop or relative
+    /// offsets from the current position.
     ///
-    /// If you use absolute coordinates, the top left corner of your monitor
-    /// screen is x=0 y=0. Move the cursor down the screen by increasing the y
-    /// and to the right by increasing x coordinate.
+    /// If you use absolute coordinates, `(0, 0)` is the top-left corner of the
+    /// primary display (or the virtual root on X11). Moving down increases `y`
+    /// and moving right increases `x`. Coordinates on secondary monitors may
+    /// exceed the primary display's dimensions or be negative when a monitor
+    /// is positioned to the left of or above the primary display. Use
+    /// [`Mouse::monitors`] or [`Mouse::move_mouse_on_monitor`] to target a
+    /// specific monitor.
     ///
     /// If you use relative coordinates, a positive x value moves the mouse
     /// cursor `x` pixels to the right. A negative value for `x` moves the mouse
@@ -373,18 +551,89 @@ pub trait Mouse {
         ))
     }
 
-    /// Get the (width, height) of the main display in pixels. This currently
-    /// only works on the main display
+    /// Get the (width, height) of the main display in pixels.
     ///
     /// On Windows, the size is reported in physical pixels. Enigo temporarily
     /// switches the calling thread to per-monitor DPI awareness for the query,
     /// so the result does not depend on the process DPI awareness mode.
+    ///
+    /// For multi-monitor layouts, see [`Mouse::monitors`] and
+    /// [`Mouse::virtual_display`].
     ///
     /// # Errors
     /// Have a look at the documentation of [`InputError`] to see under which
     /// conditions an error will be returned.
     #[doc(alias = "main_display_size")]
     fn main_display(&self) -> InputResult<(i32, i32)>;
+
+    /// Returns all active monitors in the virtual desktop, with the primary
+    /// monitor first when known.
+    ///
+    /// Each [`Monitor`] reports its origin `(x, y)`, dimensions `(width,
+    /// height)`, primary flag, and DPI `scale_factor` in the same coordinate
+    /// space used by [`Mouse::move_mouse`] and [`Mouse::location`].
+    ///
+    /// # Errors
+    /// Returns [`InputError::Simulate`] if the active platform or protocol
+    /// cannot enumerate monitors or reports no active displays.
+    #[doc(alias = "displays", alias = "screens")]
+    fn monitors(&self) -> InputResult<Vec<Monitor>> {
+        Err(InputError::Simulate(
+            "listing monitors is not supported by this platform or protocol",
+        ))
+    }
+
+    /// Returns the bounding [`Rect`] spanning all active monitors in the
+    /// virtual desktop.
+    ///
+    /// The returned rectangle's `x` and `y` may be negative when a secondary
+    /// monitor is placed to the left of or above the primary display.
+    ///
+    /// # Errors
+    /// Have a look at the documentation of [`InputError`] to see under which
+    /// conditions an error will be returned.
+    #[doc(alias = "virtual_screen", alias = "desktop_bounds")]
+    fn virtual_display(&self) -> InputResult<Rect> {
+        if let Ok(monitors) = self.monitors()
+            && let Some(bounds) = Rect::bounding_box(monitors.iter().map(Monitor::bounds))
+        {
+            return Ok(bounds);
+        }
+        let (width, height) = self.main_display()?;
+        Ok(Rect::new(0, 0, width, height))
+    }
+
+    /// Returns the monitor containing virtual desktop point `(x, y)`, or
+    /// `None` if the point does not lie on any active monitor.
+    ///
+    /// # Errors
+    /// Returns any error produced by [`Mouse::monitors`].
+    fn monitor_at(&self, x: i32, y: i32) -> InputResult<Option<Monitor>> {
+        Ok(self.monitors()?.into_iter().find(|m| m.contains(x, y)))
+    }
+
+    /// Moves the mouse cursor to `(x, y)` relative to the top-left corner of
+    /// the monitor with the given `monitor_id` (from [`Monitor::id`]).
+    ///
+    /// # Errors
+    /// Returns [`InputError::InvalidInput`] if no active monitor matches
+    /// `monitor_id` or if the translated global coordinates overflow `i32`, or
+    /// any error from [`Mouse::monitors`] / [`Mouse::move_mouse`].
+    #[doc(alias = "move_mouse_to_display")]
+    fn move_mouse_on_monitor(&mut self, monitor_id: u64, x: i32, y: i32) -> InputResult<()> {
+        let monitor = self
+            .monitors()?
+            .into_iter()
+            .find(|m| m.id == monitor_id)
+            .ok_or(InputError::InvalidInput("monitor id not found"))?;
+        let global_x = monitor.x.checked_add(x).ok_or(InputError::InvalidInput(
+            "x coordinate overflows virtual desktop space",
+        ))?;
+        let global_y = monitor.y.checked_add(y).ok_or(InputError::InvalidInput(
+            "y coordinate overflows virtual desktop space",
+        ))?;
+        self.move_mouse(global_x, global_y, Coordinate::Abs)
+    }
 
     /// Get the location of the mouse in pixels
     ///
@@ -534,3 +783,171 @@ impl Default for Settings {
 #[cfg(test)]
 /// Module containing all the platform independent tests for the traits
 mod tests;
+
+#[cfg(test)]
+mod multi_monitor_unit_tests {
+    use super::*;
+    use crate::agent::{Agent, Token};
+
+    struct MockMouse {
+        monitors: Vec<Monitor>,
+        moved_to: Option<(i32, i32, Coordinate)>,
+    }
+
+    impl Keyboard for MockMouse {
+        fn fast_text(&mut self, _text: &str) -> InputResult<Option<()>> {
+            Ok(Some(()))
+        }
+        fn key(&mut self, _key: Key, _direction: Direction) -> InputResult<()> {
+            Ok(())
+        }
+        fn raw(&mut self, _keycode: u16, _direction: Direction) -> InputResult<()> {
+            Ok(())
+        }
+    }
+
+    impl Mouse for MockMouse {
+        fn button(&mut self, _button: Button, _direction: Direction) -> InputResult<()> {
+            Ok(())
+        }
+        fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> InputResult<()> {
+            self.moved_to = Some((x, y, coordinate));
+            Ok(())
+        }
+        fn scroll(&mut self, _length: i32, _axis: Axis) -> InputResult<()> {
+            Ok(())
+        }
+        fn main_display(&self) -> InputResult<(i32, i32)> {
+            let primary = self
+                .monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .ok_or(InputError::Simulate("no primary"))?;
+            Ok((primary.width, primary.height))
+        }
+        fn monitors(&self) -> InputResult<Vec<Monitor>> {
+            Ok(self.monitors.clone())
+        }
+        fn location(&self) -> InputResult<(i32, i32)> {
+            Ok(self.moved_to.map_or((0, 0), |(x, y, _)| (x, y)))
+        }
+    }
+
+    impl Agent for MockMouse {}
+
+    fn sample_monitors() -> Vec<Monitor> {
+        vec![
+            Monitor {
+                id: 1,
+                name: Some("Primary".to_string()),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+                scale_factor: 1.5,
+            },
+            Monitor {
+                id: 2,
+                name: Some("Left".to_string()),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+                scale_factor: 1.0,
+            },
+            Monitor {
+                id: 3,
+                name: Some("Top".to_string()),
+                x: 0,
+                y: -1080,
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+                scale_factor: 2.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn rect_geometry_and_transforms() {
+        let left = Rect::new(-1920, 0, 1920, 1080);
+        assert_eq!(left.right(), 0);
+        assert_eq!(left.bottom(), 1080);
+        assert!(left.contains(-1920, 0));
+        assert!(left.contains(-1, 1079));
+        assert!(!left.contains(0, 0));
+        assert!(!left.contains(-1921, 0));
+        assert!(!left.contains(-100, 1080));
+        assert_eq!(left.to_global(500, 300), (-1420, 300));
+        assert_eq!(left.to_local(-1420, 300), (500, 300));
+
+        let empty = Rect::new(0, 0, 0, 100);
+        assert!(!empty.contains(0, 0));
+    }
+
+    #[test]
+    fn rect_union_and_bounding_box() {
+        assert_eq!(Rect::bounding_box(std::iter::empty()), None);
+
+        let monitors = sample_monitors();
+        let bounds = Rect::bounding_box(monitors.iter().map(Monitor::bounds)).unwrap();
+        assert_eq!(bounds, Rect::new(-1920, -1080, 4480, 2520));
+        assert_eq!(bounds.right(), 2560);
+        assert_eq!(bounds.bottom(), 1440);
+    }
+
+    #[test]
+    fn virtual_display_and_monitor_lookup() {
+        let mock = MockMouse {
+            monitors: sample_monitors(),
+            moved_to: None,
+        };
+        assert_eq!(
+            mock.virtual_display().unwrap(),
+            Rect::new(-1920, -1080, 4480, 2520)
+        );
+        assert_eq!(mock.monitor_at(100, 100).unwrap().unwrap().id, 1);
+        assert_eq!(mock.monitor_at(-500, 500).unwrap().unwrap().id, 2);
+        assert_eq!(mock.monitor_at(100, -500).unwrap().unwrap().id, 3);
+        // Dead-zone gap above the left monitor.
+        assert_eq!(mock.monitor_at(-500, -500).unwrap(), None);
+    }
+
+    #[test]
+    fn move_mouse_on_monitor_and_agent_token() {
+        let mut mock = MockMouse {
+            monitors: sample_monitors(),
+            moved_to: None,
+        };
+        mock.move_mouse_on_monitor(2, 500, 300).unwrap();
+        assert_eq!(mock.moved_to, Some((-1420, 300, Coordinate::Abs)));
+
+        mock.execute(&Token::MoveMouseOnMonitor(3, 10, 20)).unwrap();
+        assert_eq!(mock.moved_to, Some((10, -1060, Coordinate::Abs)));
+
+        assert_eq!(
+            mock.move_mouse_on_monitor(999, 0, 0),
+            Err(InputError::InvalidInput("monitor id not found"))
+        );
+        assert!(matches!(
+            mock.move_mouse_on_monitor(2, i32::MIN, 0),
+            Err(InputError::InvalidInput(_))
+        ));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_round_trip_monitor_and_token() {
+        let monitor = &sample_monitors()[1];
+        let json = serde_json::to_string(monitor).unwrap();
+        let decoded: Monitor = serde_json::from_str(&json).unwrap();
+        assert_eq!(&decoded, monitor);
+
+        let token = Token::MoveMouseOnMonitor(2, 120, 340);
+        let json = serde_json::to_string(&token).unwrap();
+        let decoded: Token = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, token);
+    }
+}

@@ -17,6 +17,8 @@ fn main() {
 
     thread::sleep(Duration::from_secs(4));
     println!("screen dimensions: {:?}", enigo.main_display().unwrap());
+    println!("virtual display: {:?}", enigo.virtual_display().unwrap());
+    println!("monitors: {:?}", enigo.monitors().unwrap());
     println!("mouse location: {:?}", enigo.location().unwrap());
 
     thread::sleep(wait_time);
